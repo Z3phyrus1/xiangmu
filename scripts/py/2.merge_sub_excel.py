@@ -1,4 +1,6 @@
+# %%
 # -*- coding: utf-8 -*-
+
 """
 Created on Wed Jul 16 16:54:46 2025
 

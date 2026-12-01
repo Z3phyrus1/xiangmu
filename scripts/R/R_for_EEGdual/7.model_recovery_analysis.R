@@ -159,3 +159,4 @@ pl1 <- ggplot(d_plot_2, aes(y=fitted, x=L, xmin=L-L_se, xmax=L+L_se, color=cl))+
 
 ggsave(plot=pl1, filename="D:/xiangmu/figures/behavior_for_behavior/model_recovery.pdf", device="pdf",width=7.5,height=1.7)
 
+

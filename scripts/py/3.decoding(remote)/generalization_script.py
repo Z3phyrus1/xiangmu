@@ -135,8 +135,8 @@ def main():
     y_train_acc = utils.compute_accuracy_from_epochs(ep_t1_stim, ep_t1_r)
     y_test_acc = beh['acc2'].astype(int).values
 
-    y_train_conf = (beh['abs1'] > w_val).astype(int).values
-    y_test_conf = (beh['abs2'] > w_val).astype(int).values
+    y_train_conf = utils.make_confidence_label(beh, w_val, abs_col='abs1')[0]
+    y_test_conf = utils.make_confidence_label(beh, w_val, abs_col='abs1')[0]
 
     print("acc train/test:", np.unique(y_train_acc, return_counts=True), np.unique(y_test_acc, return_counts=True))
     print("conf train/test:", np.unique(y_train_conf, return_counts=True), np.unique(y_test_conf, return_counts=True))
@@ -187,6 +187,8 @@ def main():
         scores_gen_acc=scores_acc,
         scores_gen_conf=scores_conf,
         times_train=times_train,
+        confidence_rule=CS.CONFIDENCE_RULE,
+        confidence_label_schema=CS.CONFIDENCE_LABEL_SCHEMA,
         times_test=times_test
     )
     print("Done.")

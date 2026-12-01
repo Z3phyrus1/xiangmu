@@ -41,7 +41,7 @@ while ~newFile
 end
 
 %% 并口初始化
-marker.enabled = true;  % 总开关false true
+marker.enabled = false;  % 总开关false true
 marker.address = hex2dec('0xCEFC');  % 请根据实际并口地址修改
 
 % 初始化并口

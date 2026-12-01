@@ -230,7 +230,7 @@ dag2$model <-"observed\ndata"
 colnames(dag2) <- c("bin_s1", "s1", "r2", "se","model" )
 
 model_plot <- "Bayesian sampler"
-pdf(paste("D:/xiangmu/fig/behavior_for_behavior/1",model_plot,"_r2.pdf",sep=""),width=3.3,height=2.2)
+pdf(paste("D:/xiangmu/figures/behavior_for_behavior/1",model_plot,"_r2.pdf",sep=""),width=3.3,height=2.2)
 ggplot(d_plot,aes(x=s1, y=r2, color=model))+nice_theme+geom_line(size=0.8)+coord_cartesian(xlim=c(0,2.5),ylim=c(0.65,1))+labs(x =bquote(atop(paste("discriminability [",sigma,"]"), 1^"st"~"decision")), y=expression(paste(p(italic("choose right")),", ",2^"nd"," decision ") ))+scale_color_manual(values=c(viridis_pal(direction=-1,option="D")(5),bayes_col),guide=guide_legend(title=NULL,keyheight=0.8,label.theme = element_text(size=7,angle=0)))+geom_line(data=dag2,color="black")+geom_point(data=dag2,color="black",pch=21)+geom_errorbar(data=dag2,aes(ymin=r2-se,ymax=r2+se),width=0,color="black")+ggtitle(model_plot)+theme(plot.title = element_text(size = 8))
 dev.off()
 
