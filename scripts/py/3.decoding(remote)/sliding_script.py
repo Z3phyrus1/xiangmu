@@ -191,7 +191,7 @@ def main():
     times_t1, times_t2 = ep_t1_r.times, ep_t2_s.times
 
     y_acc = utils.compute_accuracy_from_epochs(ep_t1_s, ep_t1_r)
-    y_conf = (beh_aligned['abs1'] > w_val).astype(int).values
+    y_conf = utils.make_confidence_label(beh_aligned, w_val, abs_col='abs1')[0]
 
     n_min = min(len(y_acc), len(y_conf), X_t1.shape[0], X_t2.shape[0])
     if n_min <= 1:
@@ -226,6 +226,8 @@ def main():
     out_npz = os.path.join(results_dir, f'{subject}_{trial}_sliding_scores.npz')
     np.savez(
         out_npz,
+        confidence_rule=CS.CONFIDENCE_RULE,
+        confidence_label_schema=CS.CONFIDENCE_LABEL_SCHEMA,
         scores_t1_acc=s_t1_acc, scores_t1_conf=s_t1_conf,
         scores_t2_acc=s_t2_acc, scores_t2_conf=s_t2_conf,
         times_t1=times_t1, times_t2=times_t2

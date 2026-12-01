@@ -1,318 +1,305 @@
-  # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
-Created on Sun Mar 22 16:02:13 2026
+Dual-task EEG preprocessing.
 
-@author: WANGLIANGFU
+Change ``subject`` below and run this file directly.
+One subject is processed at a time; there is no parallel processing.
 """
 
+import json
 import os
+import sys
 from glob import glob
+from pathlib import Path
+
 import mne
 import numpy as np
-import pandas as pd
-from shutil import copyfile
 
-copyfile('../common_settings.py', 'common_settings.py')
-copyfile('../utils.py', 'utils.py')
+
+# -----------------------------------------------------------------------------
+# Project modules
+# -----------------------------------------------------------------------------
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+
 import common_settings as CS
 import utils
+# -----------------------------------------------------------------------------
+# Change subject here
+# -----------------------------------------------------------------------------
+subject = 'sub28'
+
+# Later decoding reads clean_epochs_*.
+# AutoReject is only an optional secondary output.
+RUN_AUTOREJECT = False
+
+LOCK_NAMES = {
+    's1': 'task1',
+    'r1': 'response1',
+    's2': 'task2',
+    'r2': 'response2',
+}
 
 
-if __name__ == "__main__":
+def process_recording(raw_file, subject, results_dir, figures_dir,
+                      overwrite=True, run_autoreject=False,
+                      make_plots=True):
+    """Process one BrainVision recording/session."""
+    del overwrite  # keep the original behavior: clean FIF files are overwritten
 
-    subject = 'sub54'
+    file_stem = os.path.basename(raw_file).replace('.vhdr', '').replace('-raw', '')
+    session_num = utils.get_session_number(os.path.basename(raw_file))
+    if session_num is None:
+        raise ValueError(f'Cannot identify session from {raw_file}')
+
+    os.makedirs(results_dir, exist_ok=True)
+    os.makedirs(figures_dir, exist_ok=True)
+
+    print('\n' + '=' * 60)
+    print(f'Processing: {os.path.basename(raw_file)}')
+    print(f'Session: {session_num}')
+    print('=' * 60)
+
+    # =====================================================================
+    # Read + basic preprocessing
+    # =====================================================================
+    raw = mne.io.read_raw_brainvision(raw_file, preload=True)
+    raw.set_montage('standard_1020')
+
+    picks = mne.pick_types(raw.info, eeg=True)
+    nyquist = raw.info['sfreq'] / 2.0
+    notch_freqs = np.arange(50, 251, 50, dtype=float)
+    notch_freqs = notch_freqs[notch_freqs < nyquist - 1.0]
+
+    if len(notch_freqs) > 0:
+        raw.notch_filter(notch_freqs, picks=picks, **CS.filter_args)
+    raw.filter(CS.fmin, CS.fmax, picks=picks, **CS.filter_args)
+    raw.set_eeg_reference('average', projection=False, verbose=False)
+
+    # =====================================================================
+    # Events: S1 - S1off - R1 - S2 - S2off - R2
+    # =====================================================================
+    events, _ = mne.events_from_annotations(
+        raw, event_id=utils.brainvision_marker_code
+    )
+
+    event_id_tasks = utils.determine_event_id(subject, session_num)
+    event_id_task1 = event_id_tasks['task1']
+    event_id_task2 = event_id_tasks['task2']
+    event_id_response = CS.response_id
+
+    trial_table = utils.build_trial_table(
+        events,
+        raw.info['sfreq'],
+        event_id_task1,
+        event_id_task2,
+        subject,
+        session_num,
+        file_stem,
+    )
+    print(f'Trials: {len(trial_table)}')
+
+    timing_summary = utils.summarize_trial_timing(
+        trial_table,
+        expected_stimulus_duration=getattr(CS, 'EXPECTED_STIMULUS_DURATION', 0.3),
+        expected_r1_to_s2=getattr(CS, 'EXPECTED_IDI', 0.42),
+        tolerance=getattr(CS, 'MARKER_TIMING_TOLERANCE', 0.05),
+    )
+    utils.print_timing_summary(timing_summary)
+
+    # =====================================================================
+    # ICA: one solution for the whole session
+    # =====================================================================
+    clean_raw, ica = utils.run_ica_cleaning_raw(
+        raw, figures_dir, file_stem, subject
+    )
+
+    # =====================================================================
+    # Task1
+    # =====================================================================
+    print('\n--- Task1 ---')
+    epochs_task1 = utils.make_one_epoch(
+        clean_raw, trial_table, 's1', event_id_task1,
+        CS.tmin_task1, CS.tmax_task1
+    )
+
+    # =====================================================================
+    # Task2
+    # =====================================================================
+    print('\n--- Task2 ---')
+    epochs_task2 = utils.make_one_epoch(
+        clean_raw, trial_table, 's2', event_id_task2,
+        CS.tmin_task2, CS.tmax_task2
+    )
+
+    # =====================================================================
+    # Response1
+    # =====================================================================
+    print('\n--- Response1 ---')
+    epochs_response1 = utils.make_one_epoch(
+        clean_raw, trial_table, 'r1', event_id_response,
+        CS.tmin_response, CS.tmax_response
+    )
+
+    # =====================================================================
+    # Response2
+    # =====================================================================
+    print('\n--- Response2 ---')
+    epochs_response2 = utils.make_one_epoch(
+        clean_raw, trial_table, 'r2', event_id_response,
+        CS.tmin_response, CS.tmax_response
+    )
+
+    # =====================================================================
+    # Common S1 baseline mean
+    # =====================================================================
+    baseline_bank = utils.compute_s1_baseline(
+        epochs_task1, CS.S1_BASELINE_WINDOW
+    )
+
+    epochs_task1 = utils.attach_baseline_metadata(
+        epochs_task1, baseline_bank, copy=False
+    )
+    epochs_task2 = utils.attach_baseline_metadata(
+        epochs_task2, baseline_bank, copy=False
+    )
+    epochs_response1 = utils.attach_baseline_metadata(
+        epochs_response1, baseline_bank, copy=False
+    )
+    epochs_response2 = utils.attach_baseline_metadata(
+        epochs_response2, baseline_bank, copy=False
+    )
+
+    # =====================================================================
+    # Save clean epochs
+    # =====================================================================
+    clean_files = {
+        's1': utils.save_clean_epochs(
+            epochs_task1, results_dir, 'task1', subject, file_stem
+        ),
+        's2': utils.save_clean_epochs(
+            epochs_task2, results_dir, 'task2', subject, file_stem
+        ),
+        'r1': utils.save_clean_epochs(
+            epochs_response1, results_dir, 'response1', subject, file_stem
+        ),
+        'r2': utils.save_clean_epochs(
+            epochs_response2, results_dir, 'response2', subject, file_stem
+        ),
+    }
+
+    # Save baseline/trial audit information.
+    audit_dir = os.path.join(results_dir, 'preprocessing_audit', file_stem)
+    os.makedirs(audit_dir, exist_ok=True)
+    utils.save_baseline_bank(
+        os.path.join(audit_dir, 's1_baseline_mean.npz'), baseline_bank
+    )
+    trial_table.to_csv(
+        os.path.join(audit_dir, 'trial_table.csv'), index=False
+    )
+    timing_summary.to_csv(
+        os.path.join(audit_dir, 'timing_summary.csv'), index=False
+    )
+
+    # ERP figures use a corrected COPY only.
+    if make_plots:
+        utils.plot_common_baseline_erp(
+            epochs_task1, event_id_task1,
+            figures_dir, session_num, 'task1'
+        )
+        utils.plot_common_baseline_erp(
+            epochs_task2, event_id_task2,
+            figures_dir, session_num, 'task2'
+        )
+        utils.plot_common_baseline_erp(
+            epochs_response1, event_id_response,
+            figures_dir, session_num, 'response1'
+        )
+        utils.plot_common_baseline_erp(
+            epochs_response2, event_id_response,
+            figures_dir, session_num, 'response2'
+        )
+
+    # Optional AutoReject branch. It never replaces clean_epochs_*.
+    if run_autoreject:
+        utils.run_autoreject_branch(
+            epochs_task1, figures_dir, session_num,
+            'task1', subject, file_stem, results_dir
+        )
+        utils.run_autoreject_branch(
+            epochs_task2, figures_dir, session_num,
+            'task2', subject, file_stem, results_dir
+        )
+        utils.run_autoreject_branch(
+            epochs_response1, figures_dir, session_num,
+            'response1', subject, file_stem, results_dir
+        )
+        utils.run_autoreject_branch(
+            epochs_response2, figures_dir, session_num,
+            'response2', subject, file_stem, results_dir
+        )
+
+    status = {
+        'status': 'complete',
+        'n_trials': int(len(trial_table)),
+        'ica_exclude': [int(x) for x in ica.exclude],
+        'clean_files': clean_files,
+        'canonical_clean_status': 'complete',
+        'timing_qc_warning_metrics': [
+            str(x)
+            for x in timing_summary.loc[
+                timing_summary['warning'], 'metric'
+            ].tolist()
+        ],
+    }
+    
+    with open(
+        os.path.join(audit_dir, 'manifest.json'),
+        'w',
+        encoding='utf-8'
+    ) as f:
+        json.dump(status, f, indent=2)
+    print(f'\nFinished {file_stem}')
+    print(f'  Task1: {len(epochs_task1)}')
+    print(f'  Task2: {len(epochs_task2)}')
+    print(f'  Response1: {len(epochs_response1)}')
+    print(f'  Response2: {len(epochs_response2)}')
+
+    return status
+
+
+# =============================================================================
+# Main: one manually selected subject, sequentially
+# =============================================================================
+if __name__ == '__main__':
+
     working_dir = os.path.join('../../..', 'data', 'eeg', subject)
-    print(f"被试文件夹: {working_dir}")
-
-    # 获取所有 vhdr 文件
-    working_data = np.sort(glob(os.path.join(working_dir, "*", '*vhdr')))
-    print(f"找到 {len(working_data)} 个数据文件")
-
     results_dir = os.path.join('../../..', 'data', 'clean_EEG', subject)
     figures_dir = os.path.join('../../..', 'figures', 'preprocessing_dual', subject)
-    for f in [results_dir, figures_dir]:
-        if not os.path.exists(f):
-            os.makedirs(f)
 
-    # 循环处理每个文件（不合并）
+    print(f'Subject: {subject}')
+    print(f'EEG folder: {working_dir}')
+
+    working_data = np.sort(
+        glob(os.path.join(working_dir, '*', '*.vhdr'))
+    )
+    print(f'Found {len(working_data)} files')
+
+    if len(working_data) == 0:
+        raise FileNotFoundError(f'No .vhdr files found under {working_dir}')
+
+    os.makedirs(results_dir, exist_ok=True)
+    os.makedirs(figures_dir, exist_ok=True)
+
     for raw_file in working_data:
-        print(f"\n{'=' * 60}")
-        print(f"处理文件: {os.path.basename(raw_file)}")
-        print(f"{'=' * 60}")
-
-        # 文件唯一标识
-        file_stem = os.path.basename(raw_file).replace('.vhdr', '').replace('-raw', '')
-
-        # 提取 session 数字
-        session_num = utils.get_session_number(os.path.basename(raw_file))
-        if session_num is None:
-            print("无法识别session，跳过此文件")
-            continue
-
-        # 动态决定 event_id
-        event_id_tasks = utils.determine_event_id(subject, session_num)
-        event_id_task1 = event_id_tasks['task1']
-        event_id_task2 = event_id_tasks['task2']
-        event_id_belief = {'right': 2, 'left': 1}  # 若后续不用可删除
-        event_id_response = {'left': 1, 'right': 2}  # 保持原样，不添加 17, 18
-
-        print(f"Session: {session_num}")
-        print(f"  task1 Event ID: {event_id_task1}")
-        print(f"  task2 Event ID: {event_id_task2}")
-
-        # ============================================================
-        # 读取和预处理原始数据
-        # ============================================================
-        raw = mne.io.read_raw_brainvision(raw_file, preload=True)
-        raw.set_montage('standard_1020')
-        raw.set_eeg_reference('average', projection=True)
-
-        picks = mne.pick_types(raw.info, eeg=True)
-        raw.notch_filter(np.arange(50, 251, 50), picks=picks, **CS.filter_args)
-        raw.filter(CS.fmin, CS.fmax, picks=picks, **CS.filter_args)
-        # manual_bads = ['FC6','T8','FT8','FT10']
-        # raw.info['bads'] = manual_bads
-        # print(f"[BADS] 手动标记坏道: {raw.info['bads']}")
-        # if len(raw.info['bads']) > 0:
-        #     raw.interpolate_bads(reset_bads=True)
-        #     print("[BADS] 已插值坏道")
-        events, _ = mne.events_from_annotations(raw)
-        num_trials = (len(events) - 1) // CS.events_per_trial
-
-        # ============================================================
-        # Task1 预处理（锁时在刺激呈现）
-        # ============================================================
-        print("\n--- Task1 预处理 ---")
-        epochs_task1 = mne.Epochs(
-            raw,
-            events=events, event_id=event_id_task1,
-            tmin=CS.tmin_task1, tmax=CS.tmax_task1,
-            baseline=None, picks=picks, preload=True, detrend=1
+        process_recording(
+            raw_file,
+            subject,
+            results_dir,
+            figures_dir,
+            run_autoreject=RUN_AUTOREJECT,
+            make_plots=True,
         )
 
-        clean_epochs_task1 = utils.run_ica_cleaning(
-            epochs_task1, picks, figures_dir, session_num, 'task1'
-        )
-
-        # 保存 baseline 用于后续拼接（整个 [-1.2, 0] 区间）
-        epoch_task1_baseline = epochs_task1.copy().crop(CS.baseline_task1[0], CS.baseline_task1[1])
-        baseline_data = epoch_task1_baseline.get_data(copy=True)
-
-        # 基线矫正和绘图（ICA后）
-        clean_epochs_task1_copy = clean_epochs_task1.copy()
-        clean_epochs_task1_copy.apply_baseline(CS.baseline_task1)
-        utils.plot_and_save_joint(
-            clean_epochs_task1_copy, event_id_task1, figures_dir, session_num, 'task1'
-        )
-
-        # AutoReject
-        ar_epochs_task1, reject_log_task1 = utils.run_autoreject(
-            clean_epochs_task1, picks, figures_dir, session_num, 'task1'
-        )
-
-        # AutoReject 后 ERP 可视化
-        print("\n--- Task1 AutoReject 后 ERP 可视化 ---")
-        ar_epochs_task1_baseline = ar_epochs_task1.copy()
-        ar_epochs_task1_baseline.apply_baseline(CS.baseline_task1)
-        utils.plot_post_autoreject_erp(
-            ar_epochs_task1_baseline, event_id_task1,
-            figures_dir, session_num, 'task1', subject, file_stem
-        )
-
-        # 保存日志 & 文件
-        utils.save_preprocessing_log(
-            subject, file_stem, 'task1',
-            len(epochs_task1), clean_epochs_task1, ar_epochs_task1, results_dir
-        )
-        utils.save_epochs(
-            clean_epochs_task1, ar_epochs_task1, reject_log_task1,
-            results_dir, f"task1_ICA_{subject}_{file_stem}"
-        )
-
-        # ============================================================
-        # Task2 预处理（锁时在刺激呈现）
-        # ============================================================
-        print("\n--- Task2 预处理 ---")
-        epochs_task2 = mne.Epochs(
-            raw,
-            events=events, event_id=event_id_task2,
-            tmin=CS.tmin_task2, tmax=CS.tmax_task2,
-            baseline=None, picks=picks, preload=True, detrend=1
-        )
-
-        clean_epochs_task2 = utils.run_ica_cleaning(
-            epochs_task2, picks, figures_dir, session_num, 'task2'
-        )
-
-        # 拼接 baseline
-        epochs_data_task2 = clean_epochs_task2.get_data(copy=True)
-        epochs_data_task2 = utils.concatenate_baseline(epochs_data_task2, baseline_data)
-
-        picked_conditions = [events[:, -1] == val for val in event_id_task2.values()]
-        events_task2 = events[np.logical_or(*picked_conditions)]
-
-        # 拼接后 tmin
-        tmin_task2_concat = CS.tmin_task1 + CS.tmin_task2
-
-        clean_epochs_task2 = mne.EpochsArray(
-            epochs_data_task2, clean_epochs_task2.info,
-            events=events_task2, tmin=tmin_task2_concat, event_id=event_id_task2
-        )
-
-        # 基线矫正和绘图（ICA后）
-        clean_epochs_task2_copy = clean_epochs_task2.copy()
-        clean_epochs_task2_copy.apply_baseline(CS.baseline_task2)
-        utils.plot_and_save_joint(
-            clean_epochs_task2_copy, event_id_task2, figures_dir, session_num, 'task2'
-        )
-
-        # AutoReject（建议使用 baseline 后版本）
-        ar_epochs_task2, reject_log_task2 = utils.run_autoreject(
-            clean_epochs_task2_copy, picks, figures_dir, session_num, 'task2'
-        )
-
-        # AutoReject 后 ERP 可视化
-        print("\n--- Task2 AutoReject 后 ERP 可视化 ---")
-        ar_epochs_task2_baseline = ar_epochs_task2.copy()
-        ar_epochs_task2_baseline.apply_baseline(CS.baseline_task2)
-        utils.plot_post_autoreject_erp(
-            ar_epochs_task2_baseline, event_id_task2,
-            figures_dir, session_num, 'task2', subject, file_stem
-        )
-
-        # 保存日志 & 文件
-        utils.save_preprocessing_log(
-            subject, file_stem, 'task2',
-            len(epochs_task2), clean_epochs_task2, ar_epochs_task2, results_dir
-        )
-        utils.save_epochs(
-            clean_epochs_task2, ar_epochs_task2, reject_log_task2,
-            results_dir, f"task2_ICA_{subject}_{file_stem}"
-        )
-
-        # ============================================================
-        # Response1 预处理（锁时在反应）
-        # ============================================================
-        print("\n--- Response1 预处理 ---")
-        response1_indices = utils.get_event_indices(events, CS.events_per_trial, 3, num_trials)
-        response1_events = events[response1_indices]
-
-        epochs_response1 = mne.Epochs(
-            raw,
-            events=response1_events, event_id=event_id_response,
-            tmin=CS.tmin_response, tmax=CS.tmax_response,
-            baseline=None, picks=picks, preload=True, detrend=1
-        )
-
-        clean_epochs_response1 = utils.run_ica_cleaning(
-            epochs_response1, picks, figures_dir, session_num, 'response1'
-        )
-
-        # 拼接 baseline
-        epochs_data_response1 = clean_epochs_response1.get_data(copy=True)
-        epochs_data_response1 = utils.concatenate_baseline(epochs_data_response1, baseline_data)
-
-        # 拼接后 tmin
-        tmin_response_concat = CS.tmin_task1 + CS.tmin_response
-
-        clean_epochs_response1 = mne.EpochsArray(
-            epochs_data_response1, clean_epochs_response1.info,
-            events=response1_events, tmin=tmin_response_concat, event_id=event_id_response
-        )
-
-        # 基线矫正和绘图（ICA后）
-        clean_epochs_response1_copy = clean_epochs_response1.copy()
-        clean_epochs_response1_copy.apply_baseline(CS.baseline_response)
-        utils.plot_and_save_joint(
-            clean_epochs_response1_copy, event_id_response, figures_dir, session_num, 'response1'
-        )
-
-        # AutoReject（建议使用 baseline 后版本）
-        ar_epochs_response1, reject_log_response1 = utils.run_autoreject(
-            clean_epochs_response1_copy, picks, figures_dir, session_num, 'response1'
-        )
-
-        # AutoReject 后 ERP 可视化
-        print("\n--- Response1 AutoReject 后 ERP 可视化 ---")
-        ar_epochs_response1_baseline = ar_epochs_response1.copy()
-        ar_epochs_response1_baseline.apply_baseline(CS.baseline_response)
-        utils.plot_post_autoreject_erp(
-            ar_epochs_response1_baseline, event_id_response,
-            figures_dir, session_num, 'response1', subject, file_stem
-        )
-
-        # 保存日志 & 文件
-        utils.save_preprocessing_log(
-            subject, file_stem, 'response1',
-            len(epochs_response1), clean_epochs_response1, ar_epochs_response1, results_dir
-        )
-        utils.save_epochs(
-            clean_epochs_response1, ar_epochs_response1, reject_log_response1,
-            results_dir, f"response1_ICA_{subject}_{file_stem}"
-        )
-        # ============================================================
-        # Response2 预处理（锁时在反应）
-        # ============================================================
-        print("\n--- Response2 预处理 ---")
-        response2_indices = utils.get_event_indices(events, CS.events_per_trial, 6, num_trials)
-        response2_events = events[response2_indices]
-
-        epochs_response2 = mne.Epochs(
-            raw,
-            events=response2_events, event_id=event_id_response,
-            tmin=CS.tmin_response, tmax=CS.tmax_response,
-            baseline=None, picks=picks, preload=True, detrend=1
-        )
-
-        clean_epochs_response2 = utils.run_ica_cleaning(
-            epochs_response2, picks, figures_dir, session_num, 'response2'
-        )
-
-        # 拼接 baseline
-        epochs_data_response2 = clean_epochs_response2.get_data(copy=True)
-        epochs_data_response2 = utils.concatenate_baseline(epochs_data_response2, baseline_data)
-
-        # 拼接后 tmin
-        tmin_response_concat = CS.tmin_task1 + CS.tmin_response
-
-        clean_epochs_response2 = mne.EpochsArray(
-            epochs_data_response2, clean_epochs_response2.info,
-            events=response2_events, tmin=tmin_response_concat, event_id=event_id_response
-        )
-
-        # 基线矫正和绘图（ICA后）
-        clean_epochs_response2_copy = clean_epochs_response2.copy()
-        clean_epochs_response2_copy.apply_baseline(CS.baseline_response)
-        utils.plot_and_save_joint(
-            clean_epochs_response2_copy, event_id_response, figures_dir, session_num, 'response2'
-        )
-
-        # AutoReject（建议使用 baseline 后版本）
-        ar_epochs_response2, reject_log_response2 = utils.run_autoreject(
-            clean_epochs_response2_copy, picks, figures_dir, session_num, 'response2'
-        )
-
-        # AutoReject 后 ERP 可视化
-        print("\n--- Response2 AutoReject 后 ERP 可视化 ---")
-        ar_epochs_response2_baseline = ar_epochs_response2.copy()
-        ar_epochs_response2_baseline.apply_baseline(CS.baseline_response)
-        utils.plot_post_autoreject_erp(
-            ar_epochs_response2_baseline, event_id_response,
-            figures_dir, session_num, 'response2', subject, file_stem
-        )
-
-        # 保存日志 & 文件
-        utils.save_preprocessing_log(
-            subject, file_stem, 'response2',
-            len(epochs_response2), clean_epochs_response2, ar_epochs_response2, results_dir
-        )
-        utils.save_epochs(
-            clean_epochs_response2, ar_epochs_response2, reject_log_response2,
-            results_dir, f"response2_ICA_{subject}_{file_stem}"
-        )
-
-        print(f"\n✓ 文件 {file_stem} 全部预处理完成")
-        print(f"  - Task1: ICA前={len(epochs_task1)}, ICA后={len(clean_epochs_task1)}, AR后={len(ar_epochs_task1)}")
-        print(f"  - Task2: ICA前={len(epochs_task2)}, ICA后={len(clean_epochs_task2)}, AR后={len(ar_epochs_task2)}")
-        print(f"  - Response1: ICA前={len(epochs_response1)}, ICA后={len(clean_epochs_response1)}, AR后={len(ar_epochs_response1)}")
-        print(f"  - Response2: ICA前={len(epochs_response2)}, ICA后={len(clean_epochs_response2)}, AR后={len(ar_epochs_response2)}")
+    print(f'\n{subject} preprocessing completed.')
